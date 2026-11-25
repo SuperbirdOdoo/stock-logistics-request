@@ -638,6 +638,25 @@ class TestStockRequestBase(TestStockRequest):
         self.assertEqual(order.state, "done")
         self.assertEqual(len(order.stock_request_ids.move_ids), 2)
 
+    def test_stock_request_available_stock_uom(self):
+        self.main_company.stock_request_check_available_first = True
+        self._create_stock_quant(self.product, self.warehouse.lot_stock_id, 24)
+        stock_request = self.stock_request.create(
+            {
+                "product_id": self.product.id,
+                "product_uom_id": self.uom_dozen.id,
+                "product_uom_qty": 1.0,
+                "company_id": self.main_company.id,
+                "warehouse_id": self.warehouse.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+            }
+        )
+        stock_request.action_confirm()
+        self.assertEqual(stock_request.move_ids.product_uom_qty, 12.0)
+        self.assertEqual(stock_request.allocation_ids.requested_product_uom_qty, 1.0)
+        self.assertEqual(stock_request.qty_done, 1.0)
+        self.assertEqual(stock_request.state, "done")
+
     def test_stock_request_validations_01(self):
         vals = {
             "product_id": self.product.id,
@@ -869,6 +888,183 @@ class TestStockRequestBase(TestStockRequest):
         self.assertEqual(stock_request_2.qty_done, 0)
         self.assertEqual(stock_request_2.qty_cancelled, 6)
         self.assertEqual(stock_request_2.state, "cancel")
+
+    def test_create_request_backorder(self):
+        reference = self.env["stock.reference"].create({"name": "Test reference"})
+        vals = {
+            "product_id": self.product.id,
+            "product_uom_id": self.product.uom_id.id,
+            "product_uom_qty": 4.0,
+            "company_id": self.main_company.id,
+            "warehouse_id": self.warehouse.id,
+            "location_id": self.warehouse.lot_stock_id.id,
+            "reference_ids": [Command.set(reference.ids)],
+        }
+        stock_request_1 = self.stock_request.create(vals)
+        stock_request_2 = self.stock_request.create(dict(vals, product_uom_qty=6.0))
+        self.product.route_ids = [Command.set(self.route.ids)]
+        stock_request_1.action_confirm()
+        stock_request_2.action_confirm()
+        self.assertEqual(stock_request_1.move_ids, stock_request_2.move_ids)
+        self._create_stock_quant(self.product, self.ressuply_loc, 10.0)
+        picking = stock_request_1.picking_ids
+        picking.action_assign()
+        picking.move_ids.write({"quantity": 7.0, "picked": True})
+        self.env["stock.backorder.confirmation"].with_context(
+            button_validate_picking_ids=[picking.id]
+        ).create({"pick_ids": [Command.link(picking.id)]}).process()
+        self.assertEqual(stock_request_1.qty_done, 4)
+        self.assertEqual(stock_request_1.qty_in_progress, 0)
+        self.assertEqual(stock_request_1.state, "done")
+        self.assertEqual(stock_request_2.qty_done, 3)
+        self.assertEqual(stock_request_2.qty_in_progress, 3)
+        self.assertEqual(stock_request_2.qty_cancelled, 0)
+        self.assertEqual(stock_request_2.state, "open")
+        backorder = stock_request_2.picking_ids - picking
+        self.assertEqual(
+            backorder.move_ids.allocation_ids.stock_request_id, stock_request_2
+        )
+        backorder.move_ids.write({"quantity": 3.0, "picked": True})
+        backorder.button_validate()
+        self.assertEqual(stock_request_1.qty_done, 4)
+        self.assertEqual(stock_request_2.qty_done, 6)
+        self.assertEqual(stock_request_2.qty_in_progress, 0)
+        self.assertEqual(stock_request_2.state, "done")
+
+    def test_create_request_backorder_first_request_open(self):
+        reference = self.env["stock.reference"].create({"name": "Test reference"})
+        vals = {
+            "product_id": self.product.id,
+            "product_uom_id": self.product.uom_id.id,
+            "product_uom_qty": 4.0,
+            "company_id": self.main_company.id,
+            "warehouse_id": self.warehouse.id,
+            "location_id": self.warehouse.lot_stock_id.id,
+            "reference_ids": [Command.set(reference.ids)],
+        }
+        stock_request_1 = self.stock_request.create(vals)
+        stock_request_2 = self.stock_request.create(dict(vals, product_uom_qty=6.0))
+        self.product.route_ids = [Command.set(self.route.ids)]
+        stock_request_1.action_confirm()
+        stock_request_2.action_confirm()
+        self._create_stock_quant(self.product, self.ressuply_loc, 10.0)
+        picking = stock_request_1.picking_ids
+        picking.action_assign()
+        picking.move_ids.write({"quantity": 3.0, "picked": True})
+        self.env["stock.backorder.confirmation"].with_context(
+            button_validate_picking_ids=[picking.id]
+        ).create({"pick_ids": [Command.link(picking.id)]}).process()
+        backorder = (
+            stock_request_1.picking_ids | stock_request_2.picking_ids
+        ) - picking
+        self.assertEqual(
+            picking.move_ids.allocation_ids.stock_request_id, stock_request_1
+        )
+        self.assertEqual(
+            backorder.move_ids.allocation_ids.stock_request_id,
+            stock_request_1 | stock_request_2,
+        )
+        self.assertEqual(stock_request_1.qty_done, 3)
+        self.assertEqual(stock_request_1.qty_in_progress, 1)
+        self.assertEqual(stock_request_2.qty_done, 0)
+        self.assertEqual(stock_request_2.qty_in_progress, 6)
+        backorder.move_ids.write({"quantity": 7.0, "picked": True})
+        backorder.button_validate()
+        self.assertEqual(stock_request_1.qty_done, 4)
+        self.assertEqual(stock_request_1.state, "done")
+        self.assertEqual(stock_request_2.qty_done, 6)
+        self.assertEqual(stock_request_2.state, "done")
+
+    def test_split_transfer(self):
+        stock_request = self.stock_request.create(
+            {
+                "product_id": self.product.id,
+                "product_uom_id": self.product.uom_id.id,
+                "product_uom_qty": 10.0,
+                "company_id": self.main_company.id,
+                "warehouse_id": self.warehouse.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+            }
+        )
+        self.product.route_ids = [Command.set(self.route.ids)]
+        stock_request.action_confirm()
+        self._create_stock_quant(self.product, self.ressuply_loc, 10.0)
+        picking = stock_request.picking_ids
+        picking.action_assign()
+        picking.move_ids.write({"quantity": 7.0})
+        picking.action_split_transfer()
+        self.assertEqual(len(stock_request.picking_ids), 2)
+        self.assertEqual(stock_request.qty_in_progress, 10)
+        self.assertEqual(stock_request.qty_cancelled, 0)
+        for transfer in stock_request.picking_ids:
+            transfer.action_assign()
+            transfer.move_ids.write(
+                {"quantity": transfer.move_ids.product_uom_qty, "picked": True}
+            )
+            transfer.button_validate()
+        self.assertEqual(stock_request.qty_done, 10)
+        self.assertEqual(stock_request.qty_in_progress, 0)
+        self.assertEqual(stock_request.state, "done")
+
+    def test_split_transfer_cancel_one(self):
+        stock_request = self.stock_request.create(
+            {
+                "product_id": self.product.id,
+                "product_uom_id": self.product.uom_id.id,
+                "product_uom_qty": 10.0,
+                "company_id": self.main_company.id,
+                "warehouse_id": self.warehouse.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+            }
+        )
+        self.product.route_ids = [Command.set(self.route.ids)]
+        stock_request.action_confirm()
+        self._create_stock_quant(self.product, self.ressuply_loc, 10.0)
+        picking = stock_request.picking_ids
+        picking.action_assign()
+        picking.move_ids.write({"quantity": 7.0})
+        picking.action_split_transfer()
+        (stock_request.picking_ids - picking).action_cancel()
+        self.assertEqual(stock_request.qty_in_progress, 7)
+        self.assertEqual(stock_request.qty_cancelled, 3)
+        self.assertEqual(stock_request.state, "open")
+
+    def test_create_request_backorder_request_uom(self):
+        stock_request = self.stock_request.create(
+            {
+                "product_id": self.product.id,
+                "product_uom_id": self.uom_dozen.id,
+                "product_uom_qty": 1.0,
+                "company_id": self.main_company.id,
+                "warehouse_id": self.warehouse.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+            }
+        )
+        self.product.route_ids = [Command.set(self.route.ids)]
+        stock_request.action_confirm()
+        self._create_stock_quant(self.product, self.ressuply_loc, 12.0)
+        picking = stock_request.picking_ids
+        picking.action_assign()
+        picking.move_line_ids.write(
+            {"uom_id": self.product.uom_id.id, "quantity": 5.0, "picked": True}
+        )
+        self.env["stock.backorder.confirmation"].with_context(
+            button_validate_picking_ids=[picking.id]
+        ).create({"pick_ids": [Command.link(picking.id)]}).process()
+        self.assertAlmostEqual(
+            picking.move_ids.allocation_ids.allocated_product_qty, 5.0
+        )
+        backorder = stock_request.picking_ids - picking
+        self.assertAlmostEqual(
+            backorder.move_ids.allocation_ids.requested_product_qty,
+            backorder.move_ids.product_qty,
+        )
+        backorder.action_assign()
+        backorder.move_line_ids.write(
+            {"uom_id": self.product.uom_id.id, "quantity": 7.0, "picked": True}
+        )
+        backorder.button_validate()
+        self.assertEqual(stock_request.qty_in_progress, 0)
 
     def test_cancel_request(self):
         expected_date = fields.Datetime.now()
@@ -1270,13 +1466,154 @@ class TestStockRequestBase(TestStockRequest):
         self.assertEqual(sr1.state, "done")
         self.assertEqual(sr1.qty_done, 5)
         self.assertEqual(sr1.qty_cancelled, 0)
-        self.assertEqual(sr2.state, "cancel")
+        self.assertEqual(sr2.state, "done")
         self.assertEqual(sr2.qty_done, 1)
         self.assertEqual(sr2.qty_cancelled, 4)
         self.assertEqual(sr3.state, "cancel")
         self.assertEqual(sr3.qty_done, 0)
         self.assertEqual(sr3.qty_cancelled, 5)
         # Set the request order to done if there are any delivered lines
+        self.assertEqual(order.state, "done")
+
+    def _create_open_request(self):
+        stock_request = self.stock_request.create(
+            {
+                "product_id": self.product.id,
+                "product_uom_id": self.product.uom_id.id,
+                "product_uom_qty": 5.0,
+                "company_id": self.main_company.id,
+                "warehouse_id": self.warehouse.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+                "route_id": self.route.id,
+            }
+        )
+        self._create_stock_quant(self.product, self.ressuply_loc, 10.0)
+        stock_request.action_confirm()
+        return stock_request
+
+    def _validate_picking(self, picking, qty):
+        picking.action_assign()
+        picking.move_ids.quantity = qty
+        picking.move_ids.picked = True
+        picking._action_done()
+
+    def _return_picking(self, picking, qty):
+        return_picking = picking._create_return()
+        return_picking.move_ids.product_uom_qty = qty
+        return_picking.action_confirm()
+        self._validate_picking(return_picking, qty)
+
+    def test_return_after_done(self):
+        stock_request = self._create_open_request()
+        picking = stock_request.picking_ids
+        self._validate_picking(picking, 5.0)
+        self.assertEqual(stock_request.qty_done, 5.0)
+        self._return_picking(picking, 5.0)
+        self.assertEqual(stock_request.qty_done, 0.0)
+        self.assertEqual(stock_request.qty_in_progress, 0.0)
+        self.assertEqual(stock_request.qty_cancelled, 0.0)
+        self.assertEqual(stock_request.state, "done")
+
+    def test_return_with_backorder(self):
+        stock_request = self._create_open_request()
+        picking = stock_request.picking_ids
+        self._validate_picking(picking, 3.0)
+        self.assertEqual(stock_request.qty_done, 3.0)
+        self.assertEqual(stock_request.qty_in_progress, 2.0)
+        self._return_picking(picking, 3.0)
+        self.assertEqual(stock_request.qty_done, 0.0)
+        self.assertEqual(stock_request.qty_in_progress, 2.0)
+        self.assertEqual(stock_request.state, "open")
+
+    def test_push_into_request_location(self):
+        """The receipt goes to Input and a push moves it to the location of
+        the request, as with stock_request_purchase in two steps."""
+        self.warehouse.reception_steps = "two_steps"
+        supplier_loc = self.env.ref("stock.stock_location_suppliers")
+        input_loc = self.warehouse.wh_input_stock_loc_id
+        stock_request = self.stock_request.create(
+            {
+                "product_id": self.product.id,
+                "product_uom_id": self.product.uom_id.id,
+                "product_uom_qty": 5.0,
+                "company_id": self.main_company.id,
+                "warehouse_id": self.warehouse.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+                "state": "open",
+            }
+        )
+        receipt = self.env["stock.picking"].create(
+            {
+                "picking_type_id": self.warehouse.in_type_id.id,
+                "location_id": supplier_loc.id,
+                "location_dest_id": input_loc.id,
+                "move_ids": [
+                    Command.create(
+                        {
+                            "product_id": self.product.id,
+                            "product_uom_qty": 5.0,
+                            "location_id": supplier_loc.id,
+                            "location_dest_id": input_loc.id,
+                            "allocation_ids": [
+                                Command.create(
+                                    {
+                                        "stock_request_id": stock_request.id,
+                                        "requested_product_uom_qty": 5.0,
+                                    }
+                                )
+                            ],
+                        }
+                    )
+                ],
+            }
+        )
+        receipt.action_confirm()
+        self._validate_picking(receipt, 5.0)
+        self.assertEqual(stock_request.qty_done, 0.0)
+        self.assertEqual(stock_request.qty_in_progress, 5.0)
+        self.assertEqual(stock_request.state, "open")
+        push_picking = stock_request.picking_ids - receipt
+        self.assertEqual(push_picking.location_dest_id, stock_request.location_id)
+        self._validate_picking(push_picking, 5.0)
+        self.assertEqual(stock_request.qty_done, 5.0)
+        self.assertEqual(stock_request.state, "done")
+
+    def test_cancel_backorder_partially_delivered(self):
+        order = self.request_order.create(
+            {
+                "company_id": self.main_company.id,
+                "warehouse_id": self.warehouse.id,
+                "location_id": self.warehouse.lot_stock_id.id,
+                "stock_request_ids": [
+                    Command.create(
+                        {
+                            "product_id": self.product.id,
+                            "product_uom_id": self.product.uom_id.id,
+                            "product_uom_qty": 10.0,
+                            "company_id": self.main_company.id,
+                            "warehouse_id": self.warehouse.id,
+                            "location_id": self.warehouse.lot_stock_id.id,
+                        }
+                    )
+                ],
+            }
+        )
+        self.product.route_ids = [Command.set(self.route.ids)]
+        order.action_confirm()
+        self._create_stock_quant(self.product, self.ressuply_loc, 10.0)
+        picking = order.picking_ids
+        picking.action_assign()
+        picking.move_ids.write({"quantity": 6.0, "picked": True})
+        self.env["stock.backorder.confirmation"].with_context(
+            button_validate_picking_ids=[picking.id]
+        ).create({"pick_ids": [Command.link(picking.id)]}).process()
+        stock_request = order.stock_request_ids
+        self.assertEqual(stock_request.state, "open")
+        backorder = order.picking_ids - picking
+        backorder.action_cancel()
+        self.assertEqual(stock_request.qty_done, 6)
+        self.assertEqual(stock_request.qty_cancelled, 4)
+        self.assertEqual(stock_request.state, "done")
         self.assertEqual(order.state, "done")
 
 
