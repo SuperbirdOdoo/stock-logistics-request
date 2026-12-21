@@ -151,7 +151,10 @@ class StockRequestOrder(models.Model):
     def _compute_route_ids(self):
         route_obj = self.env["stock.route"]
         routes = route_obj.search(
-            [("warehouse_ids", "in", self.mapped("warehouse_id").ids)]
+            [
+                ("warehouse_ids", "in", self.mapped("warehouse_id").ids),
+                ("use_in_stock_request", "=", True),
+            ]
         )
         routes_by_warehouse = {}
         for route in routes:

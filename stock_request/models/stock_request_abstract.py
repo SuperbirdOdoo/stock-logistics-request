@@ -120,7 +120,10 @@ class StockRequest(models.AbstractModel):
     def _compute_route_ids(self):
         route_obj = self.env["stock.route"]
         routes = route_obj.search(
-            [("warehouse_ids", "in", self.mapped("warehouse_id").ids)]
+            [
+                ("warehouse_ids", "in", self.mapped("warehouse_id").ids),
+                ("use_in_stock_request", "=", True),
+            ]
         )
         routes_by_warehouse = {}
         for route in routes:
@@ -138,7 +141,10 @@ class StockRequest(models.AbstractModel):
             parents = record.get_parents().ids
             # ruff: noqa: B023
             record.route_ids = routes.filtered(
-                lambda r: any(p.location_dest_id.id in parents for p in r.rule_ids)
+                lambda r: (
+                    r.use_in_stock_request
+                    and any(p.location_dest_id.id in parents for p in r.rule_ids)
+                )
             )
 
     def get_parents(self):
