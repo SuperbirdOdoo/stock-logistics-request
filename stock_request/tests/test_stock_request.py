@@ -154,6 +154,7 @@ class TestStockRequest(BaseCommon):
                 product_categ_selectable=False,
                 product_selectable=True,
                 sequence=10,
+                use_in_stock_request=True,
                 **vals,
             )
         )
@@ -288,6 +289,31 @@ class TestStockRequestBase(TestStockRequest):
         stock_request.update(vals)
         stock_request.onchange_product_id()
         self.assertIn(self.route.id, stock_request.route_ids.ids)
+
+        unused_route = self._create_route(
+            name="Unused in stock request",
+            company_id=self.main_company.id,
+            use_in_stock_request=False,
+        )
+        self.env["stock.rule"].create(
+            {
+                "name": "Unused Transfer",
+                "route_id": unused_route.id,
+                "location_src_id": self.ressuply_loc.id,
+                "location_dest_id": self.warehouse.lot_stock_id.id,
+                "action": "pull",
+                "picking_type_id": self.warehouse.int_type_id.id,
+                "procure_method": "make_to_stock",
+                "warehouse_id": self.warehouse.id,
+                "company_id": self.main_company.id,
+            }
+        )
+        self.product.route_ids = [Command.set((self.route | unused_route).ids)]
+        stock_request.product_id = self.product
+        stock_request._compute_route_ids()
+        self.assertIn(self.route.id, stock_request.route_ids.ids)
+        self.assertNotIn(unused_route.id, stock_request.route_ids.ids)
+        self.product.route_ids = [Command.set(self.route.ids)]
 
         self.stock_request_user.company_id = self.company_2
         stock_request.company_id = self.company_2
@@ -1979,6 +2005,7 @@ class TestStockRequestOrderChainedTransfers(common.TransactionCase):
                 "name": "Backstock to Manufacturing (2 steps)",
                 "warehouse_selectable": True,
                 "warehouse_ids": [Command.set([self.warehouse.id])],
+                "use_in_stock_request": True,
                 "rule_ids": [
                     Command.create(
                         {
